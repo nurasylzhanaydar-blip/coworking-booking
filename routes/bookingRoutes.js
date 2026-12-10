@@ -28,24 +28,31 @@ router.post('/', authMiddleware, async (req, res) => {
     return res.status(400).json({ message: 'Ең кемі 30 минутқа брондауға болады' });
   }
 
+  // Транзакция: жұмыс орнының жолы құлыпталады, сондықтан бір уақытта келген екі сұраныс
+  // бір уақыт аралығын екі рет брондай алмайды (race condition).
+  const client = await pool.connect();
   try {
-    // 1. Жұмыс орнын және сағаттық бағасын алу
-    const wsResult = await pool.query(
-      'SELECT id, hourly_rate, is_available FROM workspaces WHERE id = $1',
+    await client.query('BEGIN');
+
+    // 1. Жұмыс орнын және сағаттық бағасын алу (құлыппен)
+    const wsResult = await client.query(
+      'SELECT id, hourly_rate, is_available FROM workspaces WHERE id = $1 FOR UPDATE',
       [Number(workspace_id)]
     );
 
     if (wsResult.rows.length === 0) {
+      await client.query('ROLLBACK');
       return res.status(404).json({ message: 'Жұмыс орны табылмады' });
     }
 
     const workspace = wsResult.rows[0];
     if (!workspace.is_available) {
+      await client.query('ROLLBACK');
       return res.status(400).json({ message: 'Бұл жұмыс орны уақытша қолжетімсіз' });
     }
 
     // 2. Сол уақыт аралығында қабаттасқан бронь бар-жоғын тексеру
-    const overlapResult = await pool.query(
+    const overlapResult = await client.query(
       `SELECT id FROM bookings
        WHERE workspace_id = $1
          AND status != 'cancelled'
@@ -55,28 +62,34 @@ router.post('/', authMiddleware, async (req, res) => {
     );
 
     if (overlapResult.rows.length > 0) {
+      await client.query('ROLLBACK');
       return res.status(409).json({
         message: 'Бұл уақыт аралығында жұмыс орны бос емес',
       });
     }
 
-    // 3. Жалпы бағаны есептеу
+    // 3. Жалпы бағаны есептеу және сақтау
     const totalPrice = Number((durationHours * Number(workspace.hourly_rate)).toFixed(2));
 
-    const insertResult = await pool.query(
+    const insertResult = await client.query(
       `INSERT INTO bookings (user_id, workspace_id, start_time, end_time, total_price, status)
        VALUES ($1, $2, $3, $4, $5, 'confirmed')
        RETURNING *`,
       [userId, Number(workspace_id), start.toISOString(), end.toISOString(), totalPrice]
     );
 
+    await client.query('COMMIT');
+
     res.status(201).json({
       message: 'Брондау сәтті расталды',
       booking: insertResult.rows[0],
     });
   } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
     console.error('Booking POST қатесі:', err);
     res.status(500).json({ message: 'Брондау кезінде қате шықты' });
+  } finally {
+    client.release();
   }
 });
 
